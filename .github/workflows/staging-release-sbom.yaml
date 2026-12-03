@@ -1,0 +1,76 @@
+name: Staging release SBOM verification
+
+on: # yamllint disable-line rule:truthy
+  push:
+    branches:
+      - leonor/stage-release-sbom-verification
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Run merged SBOM verification
+        shell: bash
+        env:
+          RELEASE_TAG: v0.14.2
+          IMG_BASE: quay.io/sustainable_computing_io
+          IMAGE_DIGESTS: >-
+            ["sha256:49732f00435d377a3d58897ed5e39f849f992f0dbc4aed12f6408c8d089036a5",
+             "sha256:fbab576996b23173a1ae934f81e1f8c7e1e42b11972f13543f4a2914770ec7cd"]
+        run: |
+          step_script="$RUNNER_TEMP/verify-sboms.sh"
+          yq -er '.jobs.sign.steps[] | select(.name == "Publish and verify image SBOM attestations") | .run' \
+            .github/workflows/release.yaml > "$step_script"
+          mkdir -p image-sboms
+          while IFS= read -r digest; do
+            printf '{}\n' > "image-sboms/${digest#sha256:}.spdx.json"
+          done < <(jq -er '.[]' <<< "$IMAGE_DIGESTS")
+
+          # Reuse the published attestations for this read-only test.
+          cosign() {
+            case "$1" in
+              attest) return 0 ;;
+              verify-attestation) command cosign "$@" ;;
+              *) return 1 ;;
+            esac
+          }
+          export -f cosign
+          bash --noprofile --norc -e -o pipefail "$step_script" > verified-sboms.txt
+          jq -er --arg base "$IMG_BASE" '.[] | "Verified SPDX attestation for \($base)/kepler@\(.)"' \
+            <<< "$IMAGE_DIGESTS" > "$RUNNER_TEMP/expected-sboms.txt"
+          cmp -s "$RUNNER_TEMP/expected-sboms.txt" verified-sboms.txt
+          cat verified-sboms.txt
+
+      - name: Upload verification results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-sboms
+          path: verified-sboms.txt
+          if-no-files-found: error
+
+  check-artifact:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verification results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-sboms
+
+      - name: Check both results
+        shell: bash
+        run: |
+          test "$(wc -l < verified-sboms.txt)" -eq 2
+          cat verified-sboms.txt
